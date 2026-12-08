@@ -4,7 +4,7 @@ from django.test.utils import override_settings
 from ansible_base.lib.utils.response import get_relative_url
 from ansible_base.rbac import permission_registry
 from ansible_base.rbac.models import RoleDefinition
-from test_app.models import ImmutableTask, Inventory, Organization, ResourceWithAdminPerm
+from test_app.models import CollectionImport, ImmutableTask, Inventory, Namespace, Organization, ResourceWithAdminPerm, Team
 
 
 @pytest.fixture
@@ -469,3 +469,99 @@ class TestEscalationWithCustomActions:
         response = user_api_client.post(url, data={'user': rando.pk, 'role_definition': twist_rd.pk, 'object_id': resource.pk})
         assert response.status_code == 403, response.data
         assert 'twist_resourcewithadminperm' in str(response.data)
+
+
+@pytest.mark.django_db
+class TestEscalationWithInheritedCrossTypePermissions:
+    """The escalation check must recognize permissions held through a parent object or a parent team.
+
+    Uses Organization -> Namespace -> CollectionImport, mirroring EDA's
+    Organization -> Activation -> RulebookProcess and Organization -> Project -> Rulebook.
+    In EDA, the managed "Activation Admin" role (on an activation) contains view_rulebookprocess,
+    so an Organization Admin must be able to assign it on an activation in their own org.
+
+    Permissions on a child model of the assigned object (e.g. change_collectionimport in a
+    namespace role) are "cross-type" and are checked by looking at role assignments.
+    That lookup must include roles on ancestor objects and roles held via nested team membership.
+    """
+
+    @pytest.fixture
+    def namespace(self, user, org_admin_rd, organization):
+        """Give user org admin on one org so they can see rando, put the namespace in a different org"""
+        org_admin_rd.give_permission(user, organization)
+        other_org = Organization.objects.create(name='inherited-cross-type-org')
+        return Namespace.objects.create(name='ns', organization=other_org)
+
+    @pytest.fixture
+    def namespace_editor_rd(self):
+        return RoleDefinition.objects.create_from_permissions(
+            name='namespace collection editor',
+            permissions=['view_namespace', 'view_collectionimport', 'change_collectionimport'],
+            content_type=permission_registry.content_type_model.objects.get_for_model(Namespace),
+        )
+
+    def _org_rd(self, permissions):
+        return RoleDefinition.objects.create_from_permissions(
+            name='org collection role',
+            permissions=permissions,
+            content_type=permission_registry.content_type_model.objects.get_for_model(Organization),
+        )
+
+    def _assign(self, client, rando, rd, namespace):
+        url = get_relative_url('roleuserassignment-list')
+        return client.post(url, data={'user': rando.pk, 'role_definition': rd.pk, 'object_id': namespace.pk})
+
+    def test_role_on_namespace_can_assign(self, user_api_client, user, rando, namespace, namespace_editor_rd):
+        """Control: holding the permissions through a role on the namespace itself works"""
+        ns_rd = RoleDefinition.objects.create_from_permissions(
+            name='namespace collection admin',
+            permissions=['view_namespace', 'change_namespace', 'view_collectionimport', 'change_collectionimport'],
+            content_type=permission_registry.content_type_model.objects.get_for_model(Namespace),
+        )
+        ns_rd.give_permission(user, namespace)
+
+        response = self._assign(user_api_client, rando, namespace_editor_rd, namespace)
+        assert response.status_code == 201, response.data
+
+    def test_role_on_parent_org_can_assign(self, user_api_client, user, rando, namespace, namespace_editor_rd):
+        """Holding the permissions through a role on the namespace's organization must work"""
+        org_rd = self._org_rd(['view_organization', 'view_namespace', 'change_namespace', 'view_collectionimport', 'change_collectionimport'])
+        org_rd.give_permission(user, namespace.organization)
+
+        # Sanity: the user has every permission in the role, by inheritance from the org
+        collection = CollectionImport.objects.create(name='c', namespace=namespace)
+        assert user.has_obj_perm(namespace, 'change_namespace')
+        assert user.has_obj_perm(collection, 'change_collectionimport')
+
+        response = self._assign(user_api_client, rando, namespace_editor_rd, namespace)
+        assert response.status_code == 201, response.data
+
+    def test_role_on_parent_org_missing_perm_cannot_assign(self, user_api_client, user, rando, namespace, namespace_editor_rd):
+        """Escalation is still blocked when the parent org role lacks the permission"""
+        org_rd = self._org_rd(['view_organization', 'view_namespace', 'change_namespace', 'view_collectionimport'])
+        org_rd.give_permission(user, namespace.organization)
+
+        response = self._assign(user_api_client, rando, namespace_editor_rd, namespace)
+        assert response.status_code == 403, response.data
+        assert 'change_collectionimport' in str(response.data)
+
+    def test_role_via_parent_team_can_assign(self, user_api_client, user, rando, namespace, namespace_editor_rd, member_rd):
+        """Guard: holding the permissions through nested team membership works and must keep working"""
+        ns_rd = RoleDefinition.objects.create_from_permissions(
+            name='namespace collection admin',
+            permissions=['view_namespace', 'change_namespace', 'view_collectionimport', 'change_collectionimport'],
+            content_type=permission_registry.content_type_model.objects.get_for_model(Namespace),
+        )
+        holder_team = Team.objects.create(name='holder-team', organization=namespace.organization)
+        user_team = Team.objects.create(name='user-team', organization=namespace.organization)
+        ns_rd.give_permission(holder_team, namespace)
+        member_rd.give_permission(user_team, holder_team)  # members of user_team are members of holder_team
+        member_rd.give_permission(user, user_team)
+
+        # Sanity: the user has every permission in the role, through nested team membership
+        collection = CollectionImport.objects.create(name='c', namespace=namespace)
+        assert user.has_obj_perm(namespace, 'change_namespace')
+        assert user.has_obj_perm(collection, 'change_collectionimport')
+
+        response = self._assign(user_api_client, rando, namespace_editor_rd, namespace)
+        assert response.status_code == 201, response.data
